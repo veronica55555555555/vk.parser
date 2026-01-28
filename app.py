@@ -8,7 +8,6 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 BASE_URL = "https://api.vk.com/method/"
 API_VERSION = "5.131"
 
-
 # ---------- VK API helpers ----------
 
 def get_group_id(domain, token):
@@ -22,11 +21,10 @@ def get_group_id(domain, token):
         return None
     return r["response"][0]["id"]
 
-
 def get_comments(owner_id, post_id, token, date_from=None, date_to=None):
     comments = []
     offset = 0
-    count = 200
+    count = 200  # пакет для скорости
 
     while True:
         params = {
@@ -35,7 +33,8 @@ def get_comments(owner_id, post_id, token, date_from=None, date_to=None):
             "owner_id": owner_id,
             "post_id": post_id,
             "count": count,
-            "offset": offset
+            "offset": offset,
+            "need_likes": 1  # важно для получения лайков
         }
 
         r = requests.get(f"{BASE_URL}wall.getComments", params=params).json()
@@ -54,6 +53,8 @@ def get_comments(owner_id, post_id, token, date_from=None, date_to=None):
             if date_to and comment_date > date_to:
                 continue
 
+            likes_count = c.get("likes", {}).get("count", 0)
+
             comments.append({
                 "comment_id": c.get("id"),
                 "post_id": post_id,
@@ -61,13 +62,12 @@ def get_comments(owner_id, post_id, token, date_from=None, date_to=None):
                 "author_id": c.get("from_id"),
                 "text": c.get("text", ""),
                 "date": comment_date,
-                "likes": c.get("likes", {}).get("count", 0)
+                "likes": likes_count
             })
 
         offset += count
 
     return comments
-
 
 def get_all_posts(owner_id, token, batch_size=200, max_posts=None):
     posts = []
@@ -97,7 +97,6 @@ def get_all_posts(owner_id, token, batch_size=200, max_posts=None):
             return posts[:max_posts]
 
     return posts
-
 
 def fetch_comments_parallel(owner_id, posts, token, max_comments=None, date_from=None, date_to=None, log_func=None):
     all_comments = []
@@ -129,7 +128,6 @@ def fetch_comments_parallel(owner_id, posts, token, max_comments=None, date_from
                 return all_comments[:max_comments]
 
     return all_comments
-
 
 # ---------- UI ----------
 
@@ -167,10 +165,8 @@ if len(date_range) == 2:
 
 log_container = st.empty()
 
-
 def log(msg):
     log_container.text(msg)
-
 
 # ---------- MAIN LOGIC ----------
 
@@ -227,3 +223,4 @@ if st.button("Парсить"):
             file_name="vk_comments.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
         )
+
