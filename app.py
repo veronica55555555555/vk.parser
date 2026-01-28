@@ -1,30 +1,74 @@
 import streamlit as st
 import requests
 import pandas as pd
-from datetime import datetime
+from datetime import datetime, timezone
 import io
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import time
 
 BASE_URL = "https://api.vk.com/method/"
 API_VERSION = "5.131"
 
+MAX_RETRIES = 3
+RETRY_DELAY = 1  # секунд между попытками
+
 # ---------- VK API helpers ----------
 
+def vk_request(method, params, retries=MAX_RETRIES, delay=RETRY_DELAY):
+    """Делает запрос к VK API с повторными попытками при ошибках."""
+    for attempt in range(retries):
+        try:
+            r = requests.get(f"{BASE_URL}{method}", params=params, timeout=10).json()
+            if "response" in r:
+                return r["response"]
+            elif "error" in r:
+                error_code = r["error"].get("error_code", 0)
+                # Temporary errors: too many requests, internal server, rate limit
+                if error_code in [6, 10, 29] and attempt < retries - 1:
+                    time.sleep(delay)
+                    continue
+                raise Exception(r["error"])
+        except requests.exceptions.RequestException as e:
+            if attempt < retries - 1:
+                time.sleep(delay)
+                continue
+            else:
+                raise e
+    return None
+
 def get_group_id(domain, token):
-    params = {
-        "access_token": token,
-        "v": API_VERSION,
-        "group_id": domain
-    }
-    r = requests.get(f"{BASE_URL}groups.getById", params=params).json()
-    if "response" not in r:
-        return None
-    return r["response"][0]["id"]
+    params = {"access_token": token, "v": API_VERSION, "group_id": domain}
+    response = vk_request("groups.getById", params)
+    if response:
+        return response[0]["id"]
+    return None
+
+def get_all_posts(owner_id, token, batch_size=100, max_posts=None):
+    posts = []
+    offset = 0
+    while True:
+        params = {
+            "access_token": token,
+            "v": API_VERSION,
+            "owner_id": owner_id,
+            "count": batch_size,
+            "offset": offset
+        }
+        response = vk_request("wall.get", params)
+        items = response.get("items", [])
+        if not items:
+            break
+        posts.extend(items)
+        offset += batch_size
+        if max_posts and len(posts) >= max_posts:
+            return posts[:max_posts]
+    return posts
 
 def get_comments(owner_id, post_id, token, date_from=None, date_to=None):
+    """Получает все комментарии к посту, включая вложенные (threaded)."""
     comments = []
     offset = 0
-    count = 200  # пакет для скорости
+    count = 100  # VK limit
 
     while True:
         params = {
@@ -34,26 +78,25 @@ def get_comments(owner_id, post_id, token, date_from=None, date_to=None):
             "post_id": post_id,
             "count": count,
             "offset": offset,
-            "need_likes": 1  # важно для получения лайков
+            "need_likes": 1,
+            "preview_length": 0,
+            "extended": 1
         }
 
-        r = requests.get(f"{BASE_URL}wall.getComments", params=params).json()
-        if "response" not in r:
+        response = vk_request("wall.getComments", params)
+        if not response:
             break
 
-        items = r["response"]["items"]
+        items = response.get("items", [])
         if not items:
             break
 
         for c in items:
-            comment_date = datetime.fromtimestamp(c["date"])
-
+            comment_date = datetime.fromtimestamp(c["date"], tz=timezone.utc)
             if date_from and comment_date < date_from:
                 continue
             if date_to and comment_date > date_to:
                 continue
-
-            likes_count = c.get("likes", {}).get("count", 0)
 
             comments.append({
                 "comment_id": c.get("id"),
@@ -62,43 +105,35 @@ def get_comments(owner_id, post_id, token, date_from=None, date_to=None):
                 "author_id": c.get("from_id"),
                 "text": c.get("text", ""),
                 "date": comment_date,
-                "likes": likes_count
+                "likes": c.get("likes", {}).get("count", 0),
+                "thread_level": 0
             })
+
+            # Вложенные комментарии
+            if c.get("thread", {}).get("count", 0) > 0:
+                for reply in c["thread"].get("items", []):
+                    reply_date = datetime.fromtimestamp(reply["date"], tz=timezone.utc)
+                    if date_from and reply_date < date_from:
+                        continue
+                    if date_to and reply_date > date_to:
+                        continue
+                    comments.append({
+                        "comment_id": reply.get("id"),
+                        "post_id": post_id,
+                        "post_url": f"https://vk.com/wall{owner_id}_{post_id}",
+                        "author_id": reply.get("from_id"),
+                        "text": reply.get("text", ""),
+                        "date": reply_date,
+                        "likes": reply.get("likes", {}).get("count", 0),
+                        "thread_level": 1
+                    })
 
         offset += count
 
     return comments
 
-def get_all_posts(owner_id, token, batch_size=200, max_posts=None):
-    posts = []
-    offset = 0
-
-    while True:
-        params = {
-            "access_token": token,
-            "v": API_VERSION,
-            "owner_id": owner_id,
-            "count": batch_size,
-            "offset": offset
-        }
-
-        r = requests.get(f"{BASE_URL}wall.get", params=params).json()
-        if "response" not in r:
-            break
-
-        items = r["response"]["items"]
-        if not items:
-            break
-
-        posts.extend(items)
-        offset += batch_size
-
-        if max_posts and len(posts) >= max_posts:
-            return posts[:max_posts]
-
-    return posts
-
 def fetch_comments_parallel(owner_id, posts, token, max_comments=None, date_from=None, date_to=None, log_func=None):
+    """Параллельная загрузка комментариев с повторными попытками при ошибках."""
     all_comments = []
     total_posts = len(posts)
 
@@ -111,12 +146,19 @@ def fetch_comments_parallel(owner_id, posts, token, max_comments=None, date_from
         for i, future in enumerate(as_completed(future_to_post), 1):
             post = future_to_post[future]
             post_id = post["id"]
+
             try:
                 comments = future.result()
             except Exception as e:
                 if log_func:
-                    log_func(f"❌ Ошибка при загрузке комментариев для поста {post_id}: {e}")
-                continue
+                    log_func(f"⚠ Ошибка при посте {post_id}: {e}. Повторная попытка…")
+                # Попытка повторного запроса один раз
+                try:
+                    comments = get_comments(owner_id, post_id, token, date_from, date_to)
+                except Exception as e2:
+                    if log_func:
+                        log_func(f"❌ Повторная попытка поста {post_id} не удалась: {e2}")
+                    continue
 
             all_comments.extend(comments)
             if log_func:
@@ -136,37 +178,18 @@ st.title("VK Comment Parser")
 
 token = st.text_input("VK API token", type="password")
 group_domain = st.text_input("Group domain (например: typical_norilsk)")
-
-post_id_input = st.text_input(
-    "Post ID (опционально — если пусто, парсятся все посты)"
-)
-
-max_posts = st.number_input(
-    "Максимум постов для парсинга",
-    min_value=1,
-    value=500
-)
-
-max_comments = st.number_input(
-    "Максимум комментариев",
-    min_value=1,
-    value=None
-)
-
-date_range = st.date_input(
-    "Диапазон дат (опционально)",
-    value=[]
-)
+post_id_input = st.text_input("Post ID (опционально — если пусто, парсятся все посты)")
+max_posts = st.number_input("Максимум постов для парсинга", min_value=1, value=500)
+max_comments = st.number_input("Максимум комментариев", min_value=1, value=None)
+date_range = st.date_input("Диапазон дат (опционально)", value=[])
 
 date_from, date_to = None, None
 if len(date_range) == 2:
-    date_from = datetime.combine(date_range[0], datetime.min.time())
-    date_to = datetime.combine(date_range[1], datetime.max.time())
+    date_from = datetime.combine(date_range[0], datetime.min.time(), tzinfo=timezone.utc)
+    date_to = datetime.combine(date_range[1], datetime.max.time(), tzinfo=timezone.utc)
 
 log_container = st.empty()
-
-def log(msg):
-    log_container.text(msg)
+def log(msg): log_container.text(msg)
 
 # ---------- MAIN LOGIC ----------
 
@@ -202,16 +225,18 @@ if st.button("Парсить"):
         )
 
     log_container.empty()
-
     df = pd.DataFrame(all_comments)
 
     if df.empty:
         st.warning("Комментарии не найдены")
     else:
+        # Убираем timezone, чтобы Excel не ругался
+        df["date"] = df["date"].dt.tz_localize(None)
+
         st.success(f"Получено комментариев: {len(df)}")
         st.dataframe(df, use_container_width=True)
 
-        # Генерация Excel в памяти
+        # Генерация Excel
         output = io.BytesIO()
         with pd.ExcelWriter(output, engine='openpyxl') as writer:
             df.to_excel(writer, index=False, sheet_name="Comments")
@@ -223,4 +248,3 @@ if st.button("Парсить"):
             file_name="vk_comments.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
         )
-
